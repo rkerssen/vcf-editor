@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VCF-Editor</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f6f7;--card:#fff;--ink:#17262b;--line:#b9c8cd;--acc:#0d6570;--on:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#10191c;--card:#182529;--ink:#e4eef0;--line:#3a5057;--acc:#6cc5cf;--on:#06262a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px "Segoe UI",system-ui,sans-serif}
+header{display:flex;gap:8px;flex-wrap:wrap;padding:10px;border-bottom:2px solid var(--acc)}
+button,input,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:6px 10px}
+button{cursor:pointer}
+button.main{background:var(--acc);color:var(--on);border-color:var(--acc)}
+main{display:grid;grid-template-columns:minmax(180px,280px) 1fr;gap:16px;padding:12px}
+#list button{display:block;width:100%;text-align:left;margin-top:4px}
+#list button[aria-current=true]{border-left:5px solid var(--acc);font-weight:600}
+#q,#form input,#form textarea{width:100%}
+label{display:block;margin-bottom:8px;max-width:600px}
+fieldset{border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:4px;margin:0 0 14px;max-width:620px}
+legend{font-weight:600;padding:0 6px}
+@media (max-width:600px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+<button id="open">Öffnen</button><button id="new">Neuer Kontakt</button>
+<button id="del">Kontakt löschen</button><button id="save" class="main">Speichern</button>
+<button id="lang"></button>
+<input type="file" id="file" accept=".vcf,.vcard" hidden>
+</header>
+<main>
+<nav><input id="q" placeholder="Suchen" aria-label="Suchen"><div id="list"></div></nav>
+<section id="form"></section>
+</main>
+<script>
+// ===== Language =====
+const EN = {"Öffnen": "Open", "Neuer Kontakt": "New contact", "Kontakt löschen": "Delete contact", "Speichern": "Save", "Suchen": "Search", "(ohne Namen)": "(no name)", "Öffne eine .vcf-Datei oder lege einen neuen Kontakt an.": "Open a .vcf file or create a new contact.", "Titel": "Title", "Vorname": "First name", "Nachname": "Last name", "Firma": "Company", "Position": "Job title", "Telefon": "Phone", " (mobil)": " (mobile)", " (geschäftlich)": " (work)", " (privat)": " (home)", "Telefon entfernen": "Remove phone", "+ Mobil": "+ Mobile", "+ Telefon privat": "+ Home phone", "+ Telefon geschäftlich": "+ Work phone", "Privat": "Home", "Geschäftlich": "Work", "Sonstige": "Other", "E-Mail": "Email", "E-Mail entfernen": "Remove email", "Straße und Hausnummer": "Street", "PLZ": "Postcode", "Ort": "City", "Land": "Country", "Adresse entfernen": "Remove address", "+ E-Mail": "+ Email", "+ Adresse": "+ Address", "Website": "Website", "Geburtstag (JJJJ-MM-TT)": "Birthday (YYYY-MM-DD)", "Notiz": "Note", "Diesen Eintrag entfernen?": "Remove this entry?", "Ungespeicherte Änderungen verwerfen?": "Discard unsaved changes?", "In dieser Datei wurde kein Kontakt gefunden.": "No contact found in this file.", "löschen?": "– delete?", "Es gibt noch keinen Kontakt zum Speichern.": "There is no contact to save yet.", "Speichern fehlgeschlagen: ": "Saving failed: ", "Dateiname:": "File name:"};
+let language = navigator.language.startsWith("de") ? "de" : "en";
+try { language = localStorage.getItem("lang") || language; } catch (error) {}
+// German is the source text; look up the English version if needed
+function tr(text) {
+  return language === "en" && EN[text] || text;
+}
+function applyLanguage() {
+  document.documentElement.lang = language;
+  for (const [id, text] of [["open", "Öffnen"], ["new", "Neuer Kontakt"], ["del", "Kontakt löschen"], ["save", "Speichern"]]) {
+    document.getElementById(id).textContent = tr(text);
+  }
+  document.getElementById("q").placeholder = tr("Suchen");
+  document.getElementById("q").setAttribute("aria-label", tr("Suchen"));
+  document.getElementById("lang").textContent = language === "de" ? "English" : "Deutsch";
+}
+// ===== 1. State =====
+let contacts = [];               // list of all contacts
+let current = null;              // currently selected contact
+let unsaved = false;       // any unsaved changes?
+let fileName = "kontakte.vcf";
+let target;                        // area that receives new fields
+
+// ===== 2. Helpers =====
+// Get an HTML element by its id
+function byId(id) {
+  return document.getElementById(id);
+}
+// Escape special vCard characters: \ newline , ;
+function escapeText(text) {
+  return text.replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/([,;])/g, "\\$1");
+}
+// Undo the escaping
+function unescapeText(text) {
+  return text.replace(/\\([nN\\,;])/g, (match, char) =>
+    char === "n" || char === "N" ? "\n" : char);
+}
+// Split a value at every unescaped semicolon
+function splitValue(value) {
+  const parts = [""];
+  const pieces = value.match(/\\.|;|[^\\;]+/g) || [];
+  for (const piece of pieces) {
+    if (piece === ";") parts.push("");
+    else parts[parts.length - 1] += piece;
+  }
+  return parts;
+}
+
+// ===== 3. Parsing =====
+// Turn bytes into text: UTF-8 first, otherwise Windows-1252
+function decode(bytes, charset) {
+  try {
+    return new TextDecoder(charset || "utf-8", { fatal: !charset }).decode(bytes);
+  } catch (error) {
+    return new TextDecoder("windows-1252").decode(bytes);
+  }
+}
+// Re-join folded lines
+function joinLines(text) {
+  const raw = text.split(/\r\n|\r|\n/);
+  const lines = [];
+  for (let i = 0; i < raw.length; i++) {
+    let line = raw[i];
+    const isContinuation = /^[ \t]/.test(line);
+    if (isContinuation && lines.length) {
+      lines[lines.length - 1] += line.slice(1);
+      continue;
+    }
+    // Old version 2.1: a trailing "=" means "continued"
+    if (/^[^:]*QUOTED-PRINTABLE/i.test(line)) {
+      while (line.endsWith("=") && i + 1 < raw.length) {
+        i++;
+        line = line.slice(0, -1) + raw[i];
+      }
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+// Decode the old encoding, e.g. =C3=BC becomes ü
+function decodeQuotedPrintable(value, charset) {
+  const bytes = [];
+  for (let i = 0; i < value.length; i++) {
+    const hex = value.substr(i + 1, 2);
+    if (value[i] === "=" && /^[0-9A-F]{2}$/i.test(hex)) {
+      bytes.push(parseInt(hex, 16));
+      i += 2;
+    } else {
+      bytes.push(value.charCodeAt(i) & 255);
+    }
+  }
+  return decode(new Uint8Array(bytes), charset || "utf-8");
+}
+// Turn one text line into an object
+function parseLine(line) {
+  // Pattern:     (group.)      (NAME)  (;parameters)           :(value)
+  const pattern = /^((?:[\w-]+\.)?)([\w-]+)((?:;(?:"[^"]*"|[^:";])*)*):(.*)$/;
+  const match = line.match(pattern);
+  if (!match) return null;
+  const group = match[1];
+  const name = match[2].toUpperCase();
+  let value = match[4];
+  const params = [];
+  let isQuotedPrintable = false;
+  let charset = "";
+  for (const p of match[3].split(";")) {
+    if (p === "") continue;
+    if (/^(ENCODING=)?QUOTED-PRINTABLE$/i.test(p)) isQuotedPrintable = true;
+    else if (/^CHARSET=/i.test(p)) charset = p.slice(8);
+    else if (/^(ENCODING=)?BASE64$/i.test(p)) params.push("ENCODING=b");
+    else if (p.includes("=")) params.push(p);
+    else params.push("TYPE=" + p);
+  }
+  if (isQuotedPrintable) {
+    value = decodeQuotedPrintable(value, charset);
+    if (["N", "ADR", "ORG"].includes(name)) {
+      value = value.replace(/\r?\n/g, "\\n").replace(/,/g, "\\,");
+    } else {
+      value = escapeText(value);
+    }
+  }
+  return { group, name, params, value };
+}
+// Turn the whole file into a list of contacts
+function parseVCards(text) {
+  const result = [];
+  let contact = null;
+  for (const line of joinLines(text)) {
+    if (/^BEGIN:VCARD/i.test(line)) {
+      contact = [];
+    } else if (/^END:VCARD/i.test(line)) {
+      if (contact) result.push(contact);
+      contact = null;
+    } else if (contact) {
+      const entry = parseLine(line);
+      if (entry && entry.name !== "VERSION") contact.push(entry);
+    }
+  }
+  return result;
+}
+
+// ===== 4. Back to vCard text =====
+// Fold long lines after at most 75 bytes
+function foldLine(line) {
+  let result = "";
+  let length = 0;
+  for (const char of line) {
+    const bytes = new TextEncoder().encode(char).length;
+    if (length + bytes > 75) {
+      result += "\r\n ";
+      length = 1;
+    }
+    result += char;
+    length += bytes;
+  }
+  return result;
+}
+function isFilled(entry) {
+  return ["N", "FN"].includes(entry.name) || entry.value.replace(/;/g, "") !== "";
+}
+function toVCard() {
+  let text = "";
+  for (const contact of contacts) {
+    const lines = ["BEGIN:VCARD", "VERSION:3.0"];
+    for (const e of contact) {
+      if (!isFilled(e)) continue;
+      // Skip a label that has no content
+      if (e.name === "X-ABLABEL" && e.group &&
+          !contact.some(a => a !== e && a.group === e.group && isFilled(a))) continue;
+      lines.push(foldLine(e.group + [e.name, ...e.params].join(";") + ":" + e.value));
+    }
+    lines.push("END:VCARD");
+    text += lines.join("\r\n") + "\r\n";
+  }
+  return text;
+}
+
+// ===== 5. Display =====
+function findEntry(contact, name) {
+  return contact.find(e => e.name === name);
+}
+// Get an entry, creating an empty one if missing
+function ensureEntry(contact, name) {
+  let entry = findEntry(contact, name);
+  if (!entry) {
+    entry = { group: "", name, params: [], value: "" };
+    contact.push(entry);
+  }
+  return entry;
+}
+function displayName(contact) {
+  const full = unescapeText(findEntry(contact, "FN")?.value || "");
+  const company = unescapeText(splitValue(findEntry(contact, "ORG")?.value || "")[0]);
+  return full || company || tr("(ohne Namen)");
+}
+function renderList() {
+  const query = byId("q").value.toLowerCase();
+  const matches = contacts.filter(k =>
+    k.map(e => e.name === "PHOTO" ? "" : unescapeText(e.value))
+      .join(" ").toLowerCase().includes(query));
+  matches.sort((a, b) => displayName(a).localeCompare(displayName(b), "de"));
+  byId("list").replaceChildren();
+  for (const contact of matches) {
+    const button = document.createElement("button");
+    button.textContent = displayName(contact);
+    button.setAttribute("aria-current", contact === current);
+    button.onclick = () => { current = contact; render(); };
+    byId("list").append(button);
+  }
+}
+// Create a labelled input field
+function addField(labelText, value, onInput, multiline) {
+  const label = document.createElement("label");
+  const input = document.createElement(multiline ? "textarea" : "input");
+  input.value = value;
+  input.oninput = () => {
+    onInput(input.value);
+    unsaved = true;
+    renderList();
+  };
+  label.append(tr(labelText), input);
+  target.append(label);
+}
+// Field for one part of a value, e.g. only the city of an address
+function addPartField(entry, index, labelText, after) {
+  addField(labelText, unescapeText(splitValue(entry.value)[index] || ""), newValue => {
+    const parts = splitValue(entry.value);
+    while (parts.length <= index) parts.push("");
+    parts[index] = escapeText(newValue);
+    entry.value = parts.join(";");
+    if (after) after();
+  });
+}
+// Field for a whole value
+function addSimpleField(entry, labelText, multiline) {
+  addField(labelText, unescapeText(entry.value), newValue => {
+    const raw = entry.name === "BDAY" || entry.name === "URL";
+    entry.value = raw ? newValue : escapeText(newValue);
+  }, multiline);
+}
+function createButton(text, onClick) {
+  const button = document.createElement("button");
+  button.textContent = tr(text);
+  button.style.margin = "0 6px 10px 0";
+  button.onclick = onClick;
+  target.append(button);
+}
+function addEntryButton(text, name, params, isOther) {
+  createButton(text, () => {
+    let group = "";
+    if (isOther) {
+      let no = 1;
+      while (current.some(e => e.group === "item" + no + ".")) no++;
+      group = "item" + no + ".";
+    }
+    current.push({ group, name, params, value: "" });
+    if (isOther) {
+      current.push({ group, name: "X-ABLABEL", params: [], value: "_$!<Other>!$_" });
+    }
+    unsaved = true;
+    render();
+  });
+}
+function addRemoveButton(text, entry) {
+  createButton(text, () => {
+    if (entry.value.replace(/;/g, "") && !confirm(tr("Diesen Eintrag entfernen?"))) return;
+    // Remove the entry and everything in its group
+    const remaining = current.filter(e =>
+      e !== entry && !(entry.group && e.group === entry.group));
+    contacts[contacts.indexOf(current)] = remaining;
+    current = remaining;
+    unsaved = true;
+    render();
+  });
+}
+function category(entry) {
+  const typeParams = entry.params.join(",").toUpperCase();
+  if (typeParams.includes("WORK")) return "WORK";
+  if (typeParams.includes("HOME")) return "HOME";
+  return "OTHER";
+}
+function phoneLabel(entry) {
+  if (entry.params.join(",").toUpperCase().includes("CELL")) return " (mobil)";
+  return { WORK: " (geschäftlich)", HOME: " (privat)", OTHER: "" }[category(entry)];
+}
+// Rebuild list and form
+function render() {
+  renderList();
+  const form = byId("form");
+  target = form;
+  form.replaceChildren();
+  if (!current) {
+    form.textContent = tr("Öffne eine .vcf-Datei oder lege einen neuen Kontakt an.");
+    return;
+  }
+  const contact = current;
+  const all = name => contact.filter(e => e.name === name);
+
+  // Name and company
+  const n = ensureEntry(contact, "N");
+  const fn = ensureEntry(contact, "FN");
+  const company = ensureEntry(contact, "ORG");
+  // Compose the display name from the name parts
+  const updateFullName = () => {
+    const [last, first, middle, prefix, suffix] = splitValue(n.value).map(unescapeText);
+    const full = [prefix, first, middle, last, suffix].filter(Boolean).join(" ");
+    fn.value = escapeText(full || unescapeText(splitValue(company.value)[0]));
+  };
+  addPartField(n, 3, "Titel", updateFullName);
+  addPartField(n, 1, "Vorname", updateFullName);
+  addPartField(n, 0, "Nachname", updateFullName);
+  addPartField(company, 0, "Firma", () => {
+    if (!splitValue(n.value).join("")) updateFullName();
+  });
+  ensureEntry(contact, "TITLE");
+  all("TITLE").forEach(e => addSimpleField(e, "Position"));
+
+  // Phone
+  for (const e of all("TEL")) {
+    addSimpleField(e, tr("Telefon") + tr(phoneLabel(e)));
+    addRemoveButton("Telefon entfernen", e);
+  }
+  addEntryButton("+ Mobil", "TEL", ["TYPE=CELL"]);
+  addEntryButton("+ Telefon privat", "TEL", ["TYPE=HOME"]);
+  addEntryButton("+ Telefon geschäftlich", "TEL", ["TYPE=WORK"]);
+
+  // E-mail and address in three groups
+  const groups = [["HOME", "Privat"], ["WORK", "Geschäftlich"], ["OTHER", "Sonstige"]];
+  for (const [key, heading] of groups) {
+    target = document.createElement("fieldset");
+    const legend = document.createElement("legend");
+    legend.textContent = tr(heading);
+    target.append(legend);
+    form.append(target);
+    for (const e of all("EMAIL").filter(e => category(e) === key)) {
+      addSimpleField(e, "E-Mail");
+      addRemoveButton("E-Mail entfernen", e);
+    }
+    for (const e of all("ADR").filter(e => category(e) === key)) {
+      addPartField(e, 2, "Straße und Hausnummer");
+      addPartField(e, 5, "PLZ");
+      addPartField(e, 3, "Ort");
+      addPartField(e, 6, "Land");
+      addRemoveButton("Adresse entfernen", e);
+    }
+    const other = key === "OTHER";
+    const typeParams = other ? [] : ["TYPE=" + key];
+    addEntryButton("+ E-Mail", "EMAIL", ["TYPE=INTERNET", ...typeParams], other);
+    addEntryButton("+ Adresse", "ADR", typeParams, other);
+  }
+  target = form;
+
+  // Remaining fields
+  const remaining = [["URL", "Website"], ["BDAY", "Geburtstag (JJJJ-MM-TT)"], ["NOTE", "Notiz"]];
+  for (const [name, labelText] of remaining) {
+    ensureEntry(contact, name);
+    all(name).forEach(e => addSimpleField(e, labelText, name === "NOTE"));
+  }
+}
+
+// ===== 6. Buttons =====
+byId("open").onclick = () => byId("file").click();
+
+byId("file").onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  if (unsaved && !confirm(tr("Ungespeicherte Änderungen verwerfen?"))) return;
+  const found = parseVCards(decode(new Uint8Array(await file.arrayBuffer())));
+  event.target.value = "";
+  if (!found.length) {
+    alert(tr("In dieser Datei wurde kein Kontakt gefunden."));
+    return;
+  }
+  contacts = found;
+  current = contacts[0];
+  fileName = file.name;
+  unsaved = false;
+  byId("q").value = "";
+  render();
+};
+
+byId("new").onclick = () => {
+  current = [];
+  contacts.push(current);
+  unsaved = true;
+  byId("q").value = "";
+  render();
+};
+
+byId("del").onclick = () => {
+  if (!current || !confirm("„" + displayName(current) + "“ " + tr("löschen?"))) return;
+  contacts.splice(contacts.indexOf(current), 1);
+  current = contacts[0] || null;
+  unsaved = true;
+  render();
+};
+
+byId("save").onclick = async () => {
+  if (!contacts.length) {
+    alert(tr("Es gibt noch keinen Kontakt zum Speichern."));
+    return;
+  }
+  const blob = new Blob([toVCard()], { type: "text/vcard;charset=utf-8" });
+  // Edge and Chrome: real save dialog
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await showSaveFilePicker({
+        suggestedName: fileName,
+        types: [{ description: "vCard", accept: { "text/vcard": [".vcf"] } }]
+      });
+      const writer = await handle.createWritable();
+      await writer.write(blob);
+      await writer.close();
+      fileName = handle.name;
+      unsaved = false;
+    } catch (error) {
+      if (error.name !== "AbortError") alert(tr("Speichern fehlgeschlagen: ") + error.message);
+    }
+    return;
+  }
+  // Other browsers: ask for a name and download
+  let name = prompt(tr("Dateiname:"), fileName)?.trim();
+  if (!name) return;
+  if (!/\.(vcf|vcard)$/i.test(name)) name += ".vcf";
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = fileName = name;
+  link.click();
+  unsaved = false;
+};
+
+byId("q").oninput = renderList;
+byId("lang").onclick = () => {
+  language = language === "de" ? "en" : "de";
+  try { localStorage.setItem("lang", language); } catch (error) {}
+  applyLanguage();
+  render();
+};
+window.onbeforeunload = event => { if (unsaved) event.preventDefault(); };
+applyLanguage();
+render();
+</script>
+</body>
+</html>
